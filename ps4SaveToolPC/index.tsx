@@ -476,9 +476,18 @@ function saveAttachments(message: any): any[] {
         !(a.content_type?.startsWith("image/") || IMAGE_EXT.test(a.filename ?? "")));
 }
 
+// Every piece of text inside an embed (url, title, description, fields), so links like
+// [Download](https://drive.google.com/file/d/ID) in the bot's "Upload complete" card are found too.
+function embedTexts(e: any): any[] {
+    if (!e) return [];
+    const out: any[] = [e.url, e.title, e.rawTitle, e.description, e.rawDescription];
+    for (const f of e.fields ?? []) out.push(f?.name, f?.rawName, f?.value, f?.rawValue);
+    return out;
+}
+
 // Google Drive file/folder links in the message text or embeds (the tool downloads them).
 function driveLinks(message: any): { name: string; url: string; }[] {
-    const texts: any[] = sourceMessages(message).flatMap(m => [m?.content, ...(m?.embeds ?? []).map((e: any) => e?.url)]);
+    const texts: any[] = sourceMessages(message).flatMap(m => [m?.content, ...(m?.embeds ?? []).flatMap(embedTexts)]);
     const seen = new Map<string, { name: string; url: string; }>();
     for (const t of texts) {
         if (typeof t !== "string") continue;
