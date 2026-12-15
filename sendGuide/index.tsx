@@ -10,16 +10,28 @@ import { definePluginSettings } from "@api/Settings";
 import definePlugin, { OptionType } from "@utils/types";
 import { ChannelStore, Constants, Menu, RestAPI, showToast, SnowflakeUtils } from "@webpack/common";
 
+// messageId here is only the default; the IDs in the plugin settings win
 const GUIDES = [
-    { key: "resign", label: "Resign", messageId: "1581777699628650658" },
-    { key: "reregion", label: "Reregion", messageId: "1581777637947215883" },
-    { key: "decrypt", label: "Decrypt", messageId: "1581777541012656369" },
-    { key: "encrypt", label: "Encrypt", messageId: "1581777471727083713" },
-    { key: "account-id", label: "Account ID (hex)", messageId: "1581776858217713742" },
-    { key: "quick-codes", label: "Quick codes (gundawg)", messageId: "1581776792128061573" }
-];
+    { key: "resign", label: "Resign", setting: "resignId", messageId: "1581777699628650658" },
+    { key: "reregion", label: "Reregion", setting: "reregionId", messageId: "1581777637947215883" },
+    { key: "decrypt", label: "Decrypt", setting: "decryptId", messageId: "1581777541012656369" },
+    { key: "encrypt", label: "Encrypt", setting: "encryptId", messageId: "1581777471727083713" },
+    { key: "account-id", label: "Account ID (hex)", setting: "accountIdId", messageId: "1581776858217713742" },
+    { key: "quick-codes", label: "Quick codes (gundawg)", setting: "quickCodesId", messageId: "1581776792128061573" }
+] as const;
+
+type Guide = typeof GUIDES[number];
+
+// the ID currently set in the plugin settings (falls back to the default if left empty)
+const idOf = (g: Guide): string => String((settings.store as any)[g.setting] ?? "").trim() || g.messageId;
 
 const settings = definePluginSettings({
+    resignId: { type: OptionType.STRING, description: "Resign guide: message ID", default: GUIDES[0].messageId },
+    reregionId: { type: OptionType.STRING, description: "Reregion guide: message ID", default: GUIDES[1].messageId },
+    decryptId: { type: OptionType.STRING, description: "Decrypt guide: message ID", default: GUIDES[2].messageId },
+    encryptId: { type: OptionType.STRING, description: "Encrypt guide: message ID", default: GUIDES[3].messageId },
+    accountIdId: { type: OptionType.STRING, description: "Account ID (hex) guide: message ID", default: GUIDES[4].messageId },
+    quickCodesId: { type: OptionType.STRING, description: "Quick codes (gundawg) guide: message ID", default: GUIDES[5].messageId },
     guideChannelId: {
         type: OptionType.STRING,
         description:
@@ -70,7 +82,7 @@ async function findSourceChannel(messageId: string): Promise<string | null> {
         if (ids.includes(messageId)) {
             // the other guides are usually in the same DM, so remember those too
             for (const g of GUIDES)
-                if (ids.includes(g.messageId)) cache[g.messageId] = dm.id;
+                if (ids.includes(idOf(g))) cache[idOf(g)] = dm.id;
             await DataStore.set(CACHE_KEY, cache);
             return dm.id;
         }
@@ -80,9 +92,13 @@ async function findSourceChannel(messageId: string): Promise<string | null> {
     return null;
 }
 
-async function sendGuide(guide: typeof GUIDES[number], targetId: string) {
+async function sendGuide(guide: Guide, targetId: string) {
     try {
-        const sourceId = await findSourceChannel(guide.messageId);
+        const messageId = idOf(guide);
+        if (!/^\d{15,25}$/.test(messageId)) {
+            return toast(`The ${guide.label} message ID in the plugin settings isn't a valid ID`, "critical");
+        }
+        const sourceId = await findSourceChannel(messageId);
         if (!sourceId) {
             return toast("Guide not found in your DMs. Open that DM, or put its channel ID in the plugin settings", "critical");
         }
@@ -95,7 +111,7 @@ async function sendGuide(guide: typeof GUIDES[number], targetId: string) {
                 nonce: SnowflakeUtils.fromTimestamp(Date.now()),
                 message_reference: {
                     type: 1, // 1 = forward
-                    message_id: guide.messageId,
+                    message_id: messageId,
                     channel_id: sourceId,
                     guild_id: source?.guild_id
                 }
