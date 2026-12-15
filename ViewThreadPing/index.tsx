@@ -1,0 +1,393 @@
+/*
+ * ViewThreadPing - Vencord user plugin
+ * Right-click a message and choose "View thread" to jump to that author's thread
+ * inside the thread channel (forum/text channel) you configured for the server.
+ * After opening the thread, it pings the author there.
+ * Based on the ViewThread plugin.
+ */
+
+import { definePluginSettings } from "@api/Settings";
+import { Logger } from "@utils/Logger";
+import definePlugin, { OptionType } from "@utils/types";
+import {
+    ChannelStore,
+    GuildMemberStore,
+    Menu,
+    NavigationRouter,
+    RestAPI,
+    SnowflakeUtils,
+    UserStore
+} from "@webpack/common";
+
+const logger = new Logger("ViewThreadPing");
+
+// public thread, private thread, announcement thread
+const THREAD_TYPES = [10, 11, 12];
+
+const settings = definePluginSettings({
+    threadChannelId: {
+        type: OptionType.STRING,
+        description:
+            "Thread channel ID(s): one per server, separated by commas (e.g. 123456789012345678, 234567890123456789). " +
+            "The plugin uses the one that belongs to the server you are in. If a channel can't be matched to its server " +
+            "automatically, write it as serverId:channelId. Enable Developer Mode and use Copy Channel ID to get IDs.",
+        default: ""
+    },
+    pingText: {
+        type: OptionType.STRING,
+        description: "Optional text sent after the ping (the message is \"@user <text>\"). Leave empty to send just the ping.",
+        default: ""
+    },
+    pingDelayMs: {
+        type: OptionType.NUMBER,
+        description: "Delay (ms) after opening the thread before the ping is sent",
+        default: 500
+    }
+});
+
+// Self-contained toast, so the plugin doesn't depend on Vencord's toast exports
+// (those change between Vencord versions).
+function toast(message: string) {
+    try {
+        const el = document.createElement("div");
+        el.textContent = message;
+        Object.assign(el.style, {
+            position: "fixed",
+            bottom: "80px",
+            left: "50%",
+            transform: "translateX(-50%)",
+            maxWidth: "70vw",
+            padding: "10px 16px",
+            borderRadius: "8px",
+            background: "var(--background-floating, #111)",
+            color: "var(--text-normal, #fff)",
+            boxShadow: "0 4px 16px rgba(0,0,0,.4)",
+            fontSize: "14px",
+            zIndex: "99999",
+            pointerEvents: "none"
+        });
+        document.body.appendChild(el);
+        setTimeout(() => el.remove(), 3500);
+    } catch (e) {
+        logger.log("toast failed: " + String(e));
+    }
+}
+
+// Self-contained clipboard helper (same reason as above)
+async function copyWithToast(text: string, message: string) {
+    try {
+        await navigator.clipboard.writeText(text);
+        toast(message);
+    } catch (e) {
+        logger.log("clipboard failed: " + String(e));
+        toast("Couldn't copy to the clipboard (see console)");
+    }
+}
+
+const norm = (s: any) => String(s ?? "").toLowerCase();
+
+function getNeedles(guildId: string, user: any): string[] {
+    let nick: string | undefined;
+    try {
+        nick = GuildMemberStore.getNick(guildId, user.id) ?? undefined;
+    } catch { }
+    return [user.username, user.globalName, user.global_name, nick, user.id]
+        .filter(Boolean)
+        .map(norm);
+}
+
+async function safeGet(url: string, query?: Record<string, any>) {
+    try {
+        return await RestAPI.get({ url, query });
+    } catch (e: any) {
+        const status = e?.status ?? e?.response?.status ?? "ERR";
+        logger.log(`GET ${url} failed (${status}): ${String(e?.body?.message ?? e?.message ?? "")}`);
+        return { status, body: e?.body ?? null, error: true } as any;
+    }
+}
+
+const st = (res: any) => String(res?.status ?? "?");
+
+async function getChannelInfo(channelId: string) {
+    const local: any = ChannelStore.getChannel(channelId);
+    if (local) return { parent_id: local.parent_id, type: local.type, name: local.name };
+    const res = await safeGet(`/channels/${channelId}`);
+    const ch = res?.body;
+    return ch?.id ? { parent_id: ch.parent_id, type: ch.type, name: ch.name } : null;
+}
+
+async function findThread(guildId: string, parentId: string, userIn: any, diag: string[]): Promise<string | null> {
+    let user = userIn;
+    try {
+        const real: any = UserStore.getUser(user.id);
+        if (real?.username) user = { ...user, username: real.username, globalName: real.globalName ?? user.globalName };
+    } catch { }
+
+    diag.push(`@username=${user.username} display=${user.globalName ?? user.global_name ?? "?"}`);
+
+    const clean = (s: any) => norm(s).replace(/[^a-z0-9À-￿]/g, "");
+    const needles = getNeedles(guildId, user).map(clean).filter(n => n.length >= 3);
+    const nameMatches = (t: any) => {
+        const name = clean(t?.name);
+        return !!name && needles.some(n => name === n || (n.length >= 5 && name.includes(n)));
+    };
+    const stripEdge = (s: string) => s.replace(/^[^\w]+|[^\w]+$/g, "");
+    const searchNames = [...new Set(
+        [user.username, user.globalName ?? user.global_name]
+            .filter(Boolean)
+            .map(s => stripEdge(String(s)))
+            .filter(s => s.length >= 2)
+    )];
+
+    // 1) channels already known locally
+    try {
+        const all: any[] = Object.values((ChannelStore as any).getMutableGuildChannelsForGuild?.(guildId) ?? {});
+        diag.push(`local channels: ${all.length}`);
+        const t = all.find(c => c?.parent_id === parentId && nameMatches(c));
+        if (t) return t.id;
+    } catch (e) {
+        logger.log("local lookup failed: " + String(e));
+    }
+
+    // 2) thread search by name, active then archived
+    for (const archived of [false, true]) {
+        for (const q of searchNames) {
+            const res = await safeGet(`/channels/${parentId}/threads/search`, {
+                name: q,
+                limit: 25,
+                sort_by: "last_message_time",
+                sort_order: "desc",
+                archived
+            });
+            const threads: any[] = res?.body?.threads ?? [];
+            diag.push(`thread search "${q}" archived=${archived}: status ${st(res)}, ${threads.length} results`);
+            const t = threads.find(nameMatches);
+            if (t) return t.id;
+        }
+    }
+
+    // 3) page through archived threads
+    for (const kind of ["public", "private"]) {
+        let beforeTs: string | undefined;
+        for (let page = 0; page < 10; page++) {
+            const query: Record<string, any> = { limit: 100 };
+            if (beforeTs) query.before = beforeTs;
+            const res = await safeGet(`/channels/${parentId}/threads/archived/${kind}`, query);
+            const threads: any[] = res?.body?.threads ?? [];
+            if (page === 0) {
+                diag.push(`archived ${kind}: status ${st(res)}, ${threads.length} on page 1`);
+                if (threads.length) diag.push(`  sample names: ${threads.slice(0, 5).map(t => t.name).join(" | ")}`);
+            }
+            const t = threads.find(nameMatches);
+            if (t) return t.id;
+            if (!res?.body?.has_more || !threads.length) break;
+            beforeTs = threads[threads.length - 1]?.thread_metadata?.archive_timestamp;
+            if (!beforeTs) break;
+        }
+    }
+
+    // 4) all active threads in the server
+    const active = await safeGet(`/guilds/${guildId}/threads/active`);
+    const activeThreads: any[] = active?.body?.threads ?? [];
+    diag.push(`active threads: status ${st(active)}, ${activeThreads.length} results`);
+    const a = activeThreads.find(t => t.parent_id === parentId && nameMatches(t));
+    if (a) return a.id;
+
+    // 5) message search for mentions of the user
+    for (const withChannel of [true, false]) {
+        const query: Record<string, any> = { mentions: user.id, include_nsfw: true };
+        if (withChannel) query.channel_id = parentId;
+
+        let res: any = null;
+        for (let attempt = 0; attempt < 3; attempt++) {
+            res = await safeGet(`/guilds/${guildId}/messages/search`, query);
+            if (res?.status === 202) {
+                await new Promise(r => setTimeout(r, (res.body?.retry_after ?? 1) * 1000));
+                continue;
+            }
+            break;
+        }
+        const hits: any[] = (res?.body?.messages ?? []).flat();
+        diag.push(`message search${withChannel ? " in channel" : ""}: status ${st(res)}, ${hits.length} hits`);
+
+        for (const m of hits) {
+            if (m.thread?.id && nameMatches(m.thread)) return m.thread.id;
+        }
+        for (const m of hits.slice(0, 10)) {
+            const info = await getChannelInfo(m.channel_id);
+            diag.push(`  hit channel ${m.channel_id} parent=${info?.parent_id ?? "?"} type=${info?.type ?? "?"} name=${info?.name ?? "?"}`);
+            if (m.channel_id !== parentId && info?.parent_id === parentId && THREAD_TYPES.includes(info.type) && nameMatches(info)) {
+                return m.channel_id;
+            }
+            if (m.channel_id === parentId) {
+                // forum posts: the thread id equals its starter message id
+                const startInfo = await getChannelInfo(m.id);
+                if (startInfo && startInfo.parent_id === parentId && THREAD_TYPES.includes(startInfo.type) && nameMatches(startInfo)) return m.id;
+            }
+        }
+    }
+
+    return null;
+}
+
+// ---- multi-server support: the setting can hold one thread channel per server ----
+const channelGuildCache = new Map<string, string>();
+
+async function getChannelGuild(channelId: string): Promise<string | undefined> {
+    if (channelGuildCache.has(channelId)) return channelGuildCache.get(channelId);
+    let guild: string | undefined;
+    try {
+        const local: any = ChannelStore.getChannel(channelId);
+        if (local?.guild_id) guild = local.guild_id;
+    } catch { }
+    if (!guild) {
+        const res = await safeGet(`/channels/${channelId}`);
+        if (res?.body?.guild_id) guild = res.body.guild_id;
+    }
+    if (guild) channelGuildCache.set(channelId, guild);
+    return guild;
+}
+
+// accepts "channelId" or "serverId:channelId", separated by commas, spaces or new lines
+function parseChannelEntries(raw: string) {
+    const out: { guildId?: string; channelId: string; }[] = [];
+    for (const tok of String(raw ?? "").split(/[\s,;]+/)) {
+        if (!tok) continue;
+        const pair = /^(\d{15,25})[:=](\d{15,25})$/.exec(tok);
+        if (pair) out.push({ guildId: pair[1], channelId: pair[2] });
+        else if (/^\d{15,25}$/.test(tok)) out.push({ channelId: tok });
+    }
+    return out;
+}
+
+async function resolveParentId(guildId: string, raw: string, diag: string[]): Promise<string | null> {
+    const entries = parseChannelEntries(raw);
+    diag.push(`configured thread channels: ${entries.length}`);
+
+    for (const e of entries) {
+        if (e.guildId === guildId) return e.channelId;
+    }
+
+    const unresolved: typeof entries = [];
+    for (const e of entries) {
+        if (e.guildId) continue;
+        const g = await getChannelGuild(e.channelId);
+        diag.push(`  channel ${e.channelId} -> server ${g ?? "?"}`);
+        if (g === guildId) return e.channelId;
+        if (!g) unresolved.push(e);
+    }
+
+    // a single channel whose server could not be determined: use it
+    if (entries.length === 1 && unresolved.length === 1) return unresolved[0].channelId;
+    return null;
+}
+
+function openChannel(guildId: string, channelId: string): boolean {
+    try {
+        NavigationRouter.transitionTo(`/channels/${guildId}/${channelId}`);
+        return true;
+    } catch (e) {
+        logger.log("transitionTo failed: " + String(e));
+        return false;
+    }
+}
+
+async function pingInThread(threadId: string, user: any) {
+    try {
+        const extra = String(settings.store.pingText ?? "").trim();
+        const delay = Math.max(0, Number(settings.store.pingDelayMs) || 0);
+        if (delay) await new Promise(r => setTimeout(r, delay));
+        await RestAPI.post({
+            url: `/channels/${threadId}/messages`,
+            body: {
+                content: `<@${user.id}>${extra ? " " + extra : ""}`,
+                nonce: SnowflakeUtils.fromTimestamp(Date.now()),
+                allowed_mentions: { parse: ["users"] }
+            }
+        });
+    } catch (e: any) {
+        const msg = String(e?.body?.message ?? e?.message ?? e);
+        logger.log("ping failed: " + msg);
+        toast("View Thread: couldn't send the ping (" + msg + ")");
+    }
+}
+
+async function viewThread(guildId: string, user: any) {
+    const raw = settings.store.threadChannelId;
+    if (!raw || !String(raw).trim()) {
+        toast("View Thread: set the thread channel ID(s) in the plugin settings");
+        return;
+    }
+
+    const diag: string[] = [];
+    try {
+        const parentId = await resolveParentId(guildId, raw, diag);
+        if (!parentId) {
+            const report = `[ViewThread] No thread channel configured for server ${guildId}\n` + diag.join("\n");
+            logger.log(report);
+            copyWithToast(report, "View Thread: no thread channel set for this server (debug info copied)");
+            return;
+        }
+
+        const threadId = await findThread(guildId, parentId, user, diag);
+        if (!threadId) {
+            const report =
+                `[ViewThread] No thread for ${user.username} (${user.id})\n` +
+                `guild ${guildId}, thread channel ${parentId}\n` + diag.join("\n");
+            logger.log(report);
+            copyWithToast(report, `No thread for ${user.username} (debug info copied)`);
+            return;
+        }
+
+        const foundInfo = await getChannelInfo(threadId);
+        logger.log(`${user.username} (${user.id}) -> ${threadId} (${foundInfo?.name ?? "?"})`);
+        toast(`Thread: ${foundInfo?.name ?? threadId}`);
+
+        if (!openChannel(guildId, threadId)) {
+            copyWithToast(
+                `https://discord.com/channels/${guildId}/${threadId}`,
+                "Couldn't open it in-app, thread link copied"
+            );
+        }
+
+        await pingInThread(threadId, user);
+    } catch (err) {
+        const report = `[ViewThread] Error: ${String(err)}\n${diag.join("\n")}`;
+        logger.log(report);
+        copyWithToast(report, "View Thread failed (details copied)");
+    }
+}
+
+export default definePlugin({
+    name: "ViewThreadPing",
+    description: "Adds a \"View thread\" option to the message right-click menu that opens the author's thread and pings them in it",
+    authors: [{ name: "you", id: 0n }],
+    settings,
+
+    contextMenus: {
+        "message"(children: any[], props: any) {
+            const message = props?.message;
+            const guildId: string | undefined = props?.channel?.guild_id ?? (message?.channel_id
+                ? (ChannelStore.getChannel(message.channel_id) as any)?.guild_id
+                : undefined);
+            const author = message?.author;
+            if (!guildId || !author?.id) return;
+
+            children.splice(
+                -1,
+                0,
+                <Menu.MenuGroup>
+                    <Menu.MenuItem
+                        id="vc-view-thread-ping"
+                        label="Ping in thread"
+                        action={() => viewThread(guildId, author)}
+                    />
+                </Menu.MenuGroup>
+            );
+        }
+    },
+
+    stop() {
+        channelGuildCache.clear();
+    }
+});

@@ -1,0 +1,25 @@
+.vc-leave-threads-button {
+    color: var(--icon-feedback-critical, var(--status-danger));
+    background: var(--background-base-low);
+    border: 0;
+    border-radius: 12px;
+    cursor: pointer;
+    display: flex;
+    flex-shrink: 0;
+    align-items: center;
+    justify-content: center;
+    align-self: center;
+    width: 40px;
+    height: 40px;
+    margin: 4px auto 8px;
+}
+
+.vc-leave-threads-button:hover {
+    filter: brightness(1.3);
+}
+
+.vc-leave-threads-settings {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+}
