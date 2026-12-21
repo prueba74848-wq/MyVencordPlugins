@@ -23,3 +23,20 @@
     flex-direction: column;
     gap: 8px;
 }
+
+.vc-leave-threads-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 6px 8px;
+    border-radius: 6px;
+    background: var(--background-base-low);
+}
+
+.vc-leave-threads-row-label {
+    color: var(--text-default);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
