@@ -1,8 +1,9 @@
 /*
  * ViewThreadPing - Vencord user plugin
- * Right-click a message and choose "View thread" to jump to that author's thread
- * inside the thread channel (forum/text channel) you configured for the server.
+ * Right-click a message and choose "Ping in thread" to jump to that author's thread
+ * inside the thread channel(s) (forum/text channels) you configured for the server.
  * After opening the thread, it pings the author there.
+ * Several thread channels per server can be listed; every one is searched and the author's thread where they were most recently active wins.
  * Based on the ViewThread plugin.
  */
 
@@ -28,9 +29,11 @@ const settings = definePluginSettings({
     threadChannelId: {
         type: OptionType.STRING,
         description:
-            "Thread channel ID(s): one per server, separated by commas (e.g. 123456789012345678, 234567890123456789). " +
-            "The plugin uses the one that belongs to the server you are in. If a channel can't be matched to its server " +
-            "automatically, write it as serverId:channelId. Enable Developer Mode and use Copy Channel ID to get IDs.",
+            "Thread channel ID(s), separated by commas, spaces or new lines (e.g. 123456789012345678, 234567890123456789). " +
+            "You can add several channels per server and channels for several servers. Every channel of the server you are in " +
+            "is searched, and if the author has a thread in more than one, the one where the author posted most recently is used (plugin pings don't count; threads with no posts from the author count by creation time). " +
+            "If a channel can't be matched to its server automatically, write it as serverId:channelId. " +
+            "Enable Developer Mode and use Copy Channel ID to get IDs.",
         default: ""
     },
     pingText: {
@@ -211,7 +214,7 @@ async function findThread(guildId: string, parentId: string, userIn: any, diag: 
         diag.push(`message search${withChannel ? " in channel" : ""}: status ${st(res)}, ${hits.length} hits`);
 
         for (const m of hits) {
-            if (m.thread?.id && nameMatches(m.thread)) return m.thread.id;
+            if (m.thread?.id && m.thread.parent_id === parentId && nameMatches(m.thread)) return m.thread.id;
         }
         for (const m of hits.slice(0, 10)) {
             const info = await getChannelInfo(m.channel_id);
@@ -230,7 +233,7 @@ async function findThread(guildId: string, parentId: string, userIn: any, diag: 
     return null;
 }
 
-// ---- multi-server support: the setting can hold one thread channel per server ----
+// ---- multi-server / multi-channel support: the setting can hold any number of thread channels ----
 const channelGuildCache = new Map<string, string>();
 
 async function getChannelGuild(channelId: string): Promise<string | undefined> {
@@ -260,26 +263,49 @@ function parseChannelEntries(raw: string) {
     return out;
 }
 
-async function resolveParentId(guildId: string, raw: string, diag: string[]): Promise<string | null> {
+/**
+ * The ID of the author's latest message in a thread, ignoring this plugin's own pings
+ * (otherwise every ping would make that thread look like the most recent one).
+ * Snowflakes grow over time, so a bigger ID means more recent. Falls back to the thread's own ID
+ * (its creation time) when the author hasn't written anything there.
+ */
+async function lastActivityId(threadId: string, userId: string): Promise<string> {
+    const extra = String(settings.store.pingText ?? "").trim();
+    const pings = new Set([`<@${userId}>`, `<@${userId}>${extra ? " " + extra : ""}`]);
+
+    const res = await safeGet(`/channels/${threadId}/messages`, { limit: 100 });
+    const messages: any[] = Array.isArray(res?.body) ? res.body : [];
+
+    // newest first
+    for (const m of messages) {
+        if (m?.author?.id !== userId) continue;
+        if (pings.has(String(m.content ?? "").trim())) continue;
+        return String(m.id);
+    }
+    return threadId;
+}
+
+/** Every configured thread channel that belongs to this server */
+async function resolveParentIds(guildId: string, raw: string, diag: string[]): Promise<string[]> {
     const entries = parseChannelEntries(raw);
     diag.push(`configured thread channels: ${entries.length}`);
 
-    for (const e of entries) {
-        if (e.guildId === guildId) return e.channelId;
-    }
+    const matched = new Set<string>();
+    const unresolved: string[] = [];
 
-    const unresolved: typeof entries = [];
     for (const e of entries) {
-        if (e.guildId) continue;
+        if (e.guildId) {
+            if (e.guildId === guildId) matched.add(e.channelId);
+            continue;
+        }
         const g = await getChannelGuild(e.channelId);
         diag.push(`  channel ${e.channelId} -> server ${g ?? "?"}`);
-        if (g === guildId) return e.channelId;
-        if (!g) unresolved.push(e);
+        if (g === guildId) matched.add(e.channelId);
+        else if (!g) unresolved.push(e.channelId);
     }
 
-    // a single channel whose server could not be determined: use it
-    if (entries.length === 1 && unresolved.length === 1) return unresolved[0].channelId;
-    return null;
+    // channels whose server could not be determined are only used when nothing else matched
+    return matched.size ? [...matched] : unresolved;
 }
 
 function openChannel(guildId: string, channelId: string): boolean {
@@ -321,19 +347,42 @@ async function viewThread(guildId: string, user: any) {
 
     const diag: string[] = [];
     try {
-        const parentId = await resolveParentId(guildId, raw, diag);
-        if (!parentId) {
+        const parentIds = await resolveParentIds(guildId, raw, diag);
+        if (!parentIds.length) {
             const report = `[ViewThread] No thread channel configured for server ${guildId}\n` + diag.join("\n");
             logger.log(report);
             copyWithToast(report, "View Thread: no thread channel set for this server (debug info copied)");
             return;
         }
 
-        const threadId = await findThread(guildId, parentId, user, diag);
+        // search every thread channel of this server, then keep the thread where the author was most recently active
+        const found: string[] = [];
+        for (const parentId of parentIds) {
+            diag.push(`--- searching thread channel ${parentId}`);
+            const id = await findThread(guildId, parentId, user, diag);
+            if (id) {
+                diag.push(`  found thread ${id} in ${parentId}`);
+                found.push(id);
+            }
+        }
+        let threadId: string | null = found[0] ?? null;
+        if (found.length > 1) {
+            let bestActivity: string | null = null;
+            for (const id of found) {
+                const activity = await lastActivityId(id, user.id);
+                diag.push(`  thread ${id} last activity id ${activity}`);
+                if (bestActivity === null || BigInt(activity) > BigInt(bestActivity)) {
+                    bestActivity = activity;
+                    threadId = id;
+                }
+            }
+            diag.push(`${found.length} threads found, using the one with the latest activity: ${threadId}`);
+        }
+
         if (!threadId) {
             const report =
                 `[ViewThread] No thread for ${user.username} (${user.id})\n` +
-                `guild ${guildId}, thread channel ${parentId}\n` + diag.join("\n");
+                `guild ${guildId}, thread channels ${parentIds.join(", ")}\n` + diag.join("\n");
             logger.log(report);
             copyWithToast(report, `No thread for ${user.username} (debug info copied)`);
             return;
