@@ -1,6 +1,6 @@
 import { dialog, IpcMainInvokeEvent, shell } from "electron";
 import { spawn } from "child_process";
-import { existsSync, readFileSync } from "fs";
+import { accessSync, constants as fsc, existsSync, readFileSync } from "fs";
 import { copyFile, mkdir, readFile, writeFile } from "fs/promises";
 import { request } from "http";
 import { homedir, tmpdir } from "os";
@@ -75,18 +75,59 @@ async function alive(): Promise<Conn | null> {
     } catch { return null; }
 }
 
-async function ensureRunning(exe: string): Promise<{ c?: Conn; error?: string; }> {
+// "~/x" -> home folder
+const expand = (p: string) => (p.startsWith("~/") || p === "~" ? join(homedir(), p.slice(1)) : p);
+
+// What to start: the path from the settings; on Linux/Mac a Windows path (or nothing) means the installed
+// launcher made by install_linux.sh, which also puts the Python environment first in PATH.
+function resolveExe(exe: string): string {
+    const given = expand((exe ?? "").trim());
+    if (process.platform === "win32") return given;
+    if (given && !/\.exe$/i.test(given) && existsSync(given)) return given;
+    for (const c of [join(homedir(), ".local", "share", "ps4savetool", "PS4SaveTool.sh"), join(homedir(), ".local", "share", "ps4savetool", "PS4SaveTool")]) {
+        if (existsSync(c)) return c;
+    }
+    return given;
+}
+
+function startupNote(): string {
+    for (const dir of dataDirs()) {
+        for (const f of ["serve_error.txt", "serve.log"]) {
+            try {
+                const t = readFileSync(join(dir, f), "utf8").trim();
+                if (t) return ` (${f}: ${t.split("\n").slice(-6).join(" | ").slice(0, 600)})`;
+            } catch { /* not there */ }
+        }
+    }
+    return "";
+}
+
+async function ensureRunning(exeIn: string): Promise<{ c?: Conn; error?: string; }> {
     let c = await alive();
     if (c) return { c };
-    if (!exe || !existsSync(exe)) return { error: "tool is not running and the exe path is wrong" };
+    const exe = resolveExe(exeIn);
+    if (!exe || !existsSync(exe)) {
+        return { error: process.platform === "win32"
+            ? "tool is not running and the exe path is wrong"
+            : `tool is not running and the launcher was not found (${exe || "no path set"}). Set the path in the plugin settings to PS4SaveTool.sh (normally ~/.local/share/ps4savetool/PS4SaveTool.sh)` };
+    }
+    if (process.platform !== "win32") {
+        try { accessSync(exe, fsc.X_OK); } catch { return { error: `${exe} is not executable. Run: chmod +x "${exe}"` }; }
+    }
     // --serve = no window: the tool only runs its local API in the background
-    spawn(exe, ["--serve"], { detached: true, stdio: "ignore", windowsHide: true }).unref();
+    let spawnError = "";
+    const child = spawn(exe, ["--serve"], { detached: true, stdio: "ignore", windowsHide: true });
+    child.on("error", e => { spawnError = String(e?.message ?? e); }); // without this a failed start would crash Discord's main process
+    child.unref();
     for (let i = 0; i < 120; i++) {
         await new Promise(r => setTimeout(r, 500));
         c = await alive();
         if (c) return { c };
+        if (spawnError) return { error: `could not start the tool: ${spawnError}` };
+        // the launcher ended already and wrote an error: no point waiting a minute
+        if (i >= 6 && i % 4 === 0 && startupNote().includes("serve_error.txt")) break;
     }
-    return { error: "tool did not start (see serve_error.txt / serve.log in the PS4SaveTool data folder)" };
+    return { error: `tool did not start${startupNote() || " (see serve_error.txt / serve.log in the PS4SaveTool data folder)"}` };
 }
 
 async function drop(c: Conn, session: string) {

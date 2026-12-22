@@ -14,7 +14,7 @@ const Native = VencordNative.pluginHelpers.PS4SaveToolPC as PluginNative<typeof 
 const settings = definePluginSettings({
     exePath: {
         type: OptionType.STRING,
-        description: "path to the PC tool exe (PS4SaveTool.exe), only used to start it if it is not already running",
+        description: "path to the PC tool (PS4SaveTool.exe on Windows, PS4SaveTool.sh on Linux), only used to start it if it is not already running. Linux: empty or the Windows path = ~/.local/share/ps4savetool/PS4SaveTool.sh",
         default: "C:/resign_tool/PS4SaveTool.exe"
     },
     accountId: {
@@ -476,18 +476,25 @@ function saveAttachments(message: any): any[] {
         !(a.content_type?.startsWith("image/") || IMAGE_EXT.test(a.filename ?? "")));
 }
 
-// Every piece of text inside an embed (url, title, description, fields), so links like
-// [Download](https://drive.google.com/file/d/ID) in the bot's "Upload complete" card are found too.
-function embedTexts(e: any): any[] {
-    if (!e) return [];
-    const out: any[] = [e.url, e.title, e.rawTitle, e.description, e.rawDescription];
-    for (const f of e.fields ?? []) out.push(f?.name, f?.rawName, f?.value, f?.rawValue);
+// Every string anywhere inside a message (content, embed url/title/description/fields, forwarded copies...),
+// whatever the field is called, so a link in a bot's "Upload complete" card is found even in a forward.
+const SKIP_KEYS = new Set(["author", "member", "mentions", "reactions", "stickerItems", "components"]);
+function allStrings(o: any, out: string[] = [], seen = new WeakSet<object>(), depth = 0): string[] {
+    if (typeof o === "string") { out.push(o); return out; }
+    if (!o || typeof o !== "object" || depth > 8 || seen.has(o)) return out;
+    seen.add(o);
+    for (const k of Object.keys(o)) {
+        if (SKIP_KEYS.has(k)) continue;
+        let v: any;
+        try { v = o[k]; } catch { continue; }
+        allStrings(v, out, seen, depth + 1);
+    }
     return out;
 }
 
 // Google Drive file/folder links in the message text or embeds (the tool downloads them).
 function driveLinks(message: any): { name: string; url: string; }[] {
-    const texts: any[] = sourceMessages(message).flatMap(m => [m?.content, ...(m?.embeds ?? []).flatMap(embedTexts)]);
+    const texts: string[] = sourceMessages(message).flatMap(m => allStrings(m));
     const seen = new Map<string, { name: string; url: string; }>();
     for (const t of texts) {
         if (typeof t !== "string") continue;
@@ -508,7 +515,10 @@ function saveSources(message: any): { name: string; url: string; }[] {
 }
 
 const patch: NavContextMenuPatchCallback = (children, { message }: any) => {
-    if (!saveSources(message).length) return;
+    if (!saveSources(message).length) {
+        console.log("[PS4SaveTool] nothing found on this message", message);
+        return;
+    }
     children.push(
         <Menu.MenuGroup id="ps4-save-tool">
             <Menu.MenuItem id="ps4-menu" label="PS4 Save Tool">
