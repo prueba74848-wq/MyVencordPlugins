@@ -119,7 +119,7 @@ async function getChannelInfo(channelId: string) {
     return ch?.id ? { parent_id: ch.parent_id, type: ch.type, name: ch.name } : null;
 }
 
-async function findThread(guildId: string, parentId: string, userIn: any, diag: string[]): Promise<string | null> {
+async function findThread(guildId: string, parentId: string, userIn: any, diag: string[], deep: boolean): Promise<string | null> {
     let user = userIn;
     try {
         const real: any = UserStore.getUser(user.id);
@@ -152,22 +152,34 @@ async function findThread(guildId: string, parentId: string, userIn: any, diag: 
         logger.log("local lookup failed: " + String(e));
     }
 
-    // 2) thread search by name, active then archived
-    for (const archived of [false, true]) {
-        for (const q of searchNames) {
-            const res = await safeGet(`/channels/${parentId}/threads/search`, {
+    // 2) + 4) thread search by name (active, then archived) and the server's active threads, all requested at once
+    const combos = [false, true].flatMap(archived => searchNames.map(q => ({ archived, q })));
+    const [searches, active] = await Promise.all([
+        Promise.all(combos.map(({ archived, q }) =>
+            safeGet(`/channels/${parentId}/threads/search`, {
                 name: q,
                 limit: 25,
                 sort_by: "last_message_time",
                 sort_order: "desc",
                 archived
-            });
-            const threads: any[] = res?.body?.threads ?? [];
-            diag.push(`thread search "${q}" archived=${archived}: status ${st(res)}, ${threads.length} results`);
-            const t = threads.find(nameMatches);
-            if (t) return t.id;
-        }
-    }
+            }))),
+        safeGet(`/guilds/${guildId}/threads/active`)
+    ]);
+    let byName: string | undefined;
+    searches.forEach((res, i) => {
+        const threads: any[] = res?.body?.threads ?? [];
+        diag.push(`thread search "${combos[i].q}" archived=${combos[i].archived}: status ${st(res)}, ${threads.length} results`);
+        byName ??= threads.find(nameMatches)?.id;
+    });
+    if (byName) return byName;
+
+    const activeThreads: any[] = active?.body?.threads ?? [];
+    diag.push(`active threads: status ${st(active)}, ${activeThreads.length} results`);
+    const a = activeThreads.find(t => t.parent_id === parentId && nameMatches(t));
+    if (a) return a.id;
+
+    // everything below is slow, so it only runs in the second pass
+    if (!deep) return null;
 
     // 3) page through archived threads
     for (const kind of ["public", "private"]) {
@@ -188,13 +200,6 @@ async function findThread(guildId: string, parentId: string, userIn: any, diag: 
             if (!beforeTs) break;
         }
     }
-
-    // 4) all active threads in the server
-    const active = await safeGet(`/guilds/${guildId}/threads/active`);
-    const activeThreads: any[] = active?.body?.threads ?? [];
-    diag.push(`active threads: status ${st(active)}, ${activeThreads.length} results`);
-    const a = activeThreads.find(t => t.parent_id === parentId && nameMatches(t));
-    if (a) return a.id;
 
     // 5) message search for mentions of the user
     for (const withChannel of [true, false]) {
@@ -293,16 +298,17 @@ async function resolveParentIds(guildId: string, raw: string, diag: string[]): P
     const matched = new Set<string>();
     const unresolved: string[] = [];
 
-    for (const e of entries) {
+    const guilds = await Promise.all(entries.map(e => e.guildId ? Promise.resolve(e.guildId) : getChannelGuild(e.channelId)));
+    entries.forEach((e, i) => {
+        const g = guilds[i];
         if (e.guildId) {
             if (e.guildId === guildId) matched.add(e.channelId);
-            continue;
+            return;
         }
-        const g = await getChannelGuild(e.channelId);
         diag.push(`  channel ${e.channelId} -> server ${g ?? "?"}`);
         if (g === guildId) matched.add(e.channelId);
         else if (!g) unresolved.push(e.channelId);
-    }
+    });
 
     // channels whose server could not be determined are only used when nothing else matched
     return matched.size ? [...matched] : unresolved;
@@ -347,6 +353,7 @@ async function viewThread(guildId: string, user: any) {
 
     const diag: string[] = [];
     try {
+        toast("Looking for the thread…");
         const parentIds = await resolveParentIds(guildId, raw, diag);
         if (!parentIds.length) {
             const report = `[ViewThread] No thread channel configured for server ${guildId}\n` + diag.join("\n");
@@ -355,27 +362,48 @@ async function viewThread(guildId: string, user: any) {
             return;
         }
 
-        // search every thread channel of this server, then keep the thread where the author was most recently active
+        // Runs one pass over every thread channel at once. It finishes shortly after the first hit
+        // instead of waiting for the slowest channel, so a quick match isn't held up by a slow miss.
         const found: string[] = [];
-        for (const parentId of parentIds) {
-            diag.push(`--- searching thread channel ${parentId}`);
-            const id = await findThread(guildId, parentId, user, diag);
-            if (id) {
-                diag.push(`  found thread ${id} in ${parentId}`);
-                found.push(id);
+        const pass = (deep: boolean) => new Promise<void>(resolve => {
+            let left = parentIds.length;
+            let timer: ReturnType<typeof setTimeout> | undefined;
+            const finish = () => { if (timer) clearTimeout(timer); resolve(); };
+            for (const parentId of parentIds) {
+                const log = [`--- ${deep ? "deep" : "fast"} search in thread channel ${parentId}`];
+                findThread(guildId, parentId, user, log, deep)
+                    .catch(e => { log.push(`failed: ${String(e)}`); return null; })
+                    .then(id => {
+                        diag.push(...log);
+                        if (id) {
+                            diag.push(`  found thread ${id} in ${parentId}`);
+                            if (!found.includes(id)) found.push(id);
+                            if (!timer) timer = setTimeout(finish, 600);
+                        }
+                        if (--left === 0) finish();
+                    });
             }
+        });
+
+        await pass(false);
+        if (!found.length) {
+            toast("Not in the quick search, looking through older threads…");
+            await pass(true);
         }
+
+        // several matches: keep the thread where the author was most recently active
         let threadId: string | null = found[0] ?? null;
         if (found.length > 1) {
+            const activities = await Promise.all(found.map(id => lastActivityId(id, user.id)));
             let bestActivity: string | null = null;
-            for (const id of found) {
-                const activity = await lastActivityId(id, user.id);
+            found.forEach((id, n) => {
+                const activity = activities[n];
                 diag.push(`  thread ${id} last activity id ${activity}`);
                 if (bestActivity === null || BigInt(activity) > BigInt(bestActivity)) {
                     bestActivity = activity;
                     threadId = id;
                 }
-            }
+            });
             diag.push(`${found.length} threads found, using the one with the latest activity: ${threadId}`);
         }
 
