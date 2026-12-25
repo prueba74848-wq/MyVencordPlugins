@@ -1,6 +1,6 @@
 /*
  * SendGuide - Vencord user plugin
- * Right-click any message -> "Send guide" -> pick one, and that guide message is
+ * Right-click any message -> "Send guide" -> PS4 or PS5 -> pick one, and that guide message is
  * forwarded into the channel you are in.
  */
 
@@ -10,28 +10,47 @@ import { definePluginSettings } from "@api/Settings";
 import definePlugin, { OptionType } from "@utils/types";
 import { ChannelStore, Constants, Menu, RestAPI, showToast, SnowflakeUtils } from "@webpack/common";
 
-// messageId here is only the default; the IDs in the plugin settings win
+type Platform = "ps4" | "ps5";
+
+const PLATFORMS: { id: Platform; label: string }[] = [
+    { id: "ps4", label: "PS4" },
+    { id: "ps5", label: "PS5" }
+];
+
+// ps4Id here is only the default; the IDs in the plugin settings win.
+// A guide without ps5Setting doesn't exist for PS5 (Quick codes).
 const GUIDES = [
-    { key: "resign", label: "Resign", setting: "resignId", messageId: "1581777699628650658" },
-    { key: "reregion", label: "Reregion", setting: "reregionId", messageId: "1581777637947215883" },
-    { key: "decrypt", label: "Decrypt", setting: "decryptId", messageId: "1581777541012656369" },
-    { key: "encrypt", label: "Encrypt", setting: "encryptId", messageId: "1581777471727083713" },
-    { key: "account-id", label: "Account ID (hex)", setting: "accountIdId", messageId: "1581776858217713742" },
-    { key: "quick-codes", label: "Quick codes (gundawg)", setting: "quickCodesId", messageId: "1581776792128061573" }
+    { key: "resign", label: "Resign", ps4Setting: "resignId", ps5Setting: "ps5ResignId", ps4Id: "1581777699628650658" },
+    { key: "reregion", label: "Reregion", ps4Setting: "reregionId", ps5Setting: "ps5ReregionId", ps4Id: "1581777637947215883" },
+    { key: "decrypt", label: "Decrypt", ps4Setting: "decryptId", ps5Setting: "ps5DecryptId", ps4Id: "1581777541012656369" },
+    { key: "encrypt", label: "Encrypt", ps4Setting: "encryptId", ps5Setting: "ps5EncryptId", ps4Id: "1581777471727083713" },
+    { key: "account-id", label: "Account ID (hex)", ps4Setting: "accountIdId", ps5Setting: "ps5AccountIdId", ps4Id: "1581776858217713742" },
+    { key: "quick-codes", label: "Quick codes (gundawg)", ps4Setting: "quickCodesId", ps5Setting: undefined, ps4Id: "1581776792128061573" }
 ] as const;
 
 type Guide = typeof GUIDES[number];
 
-// the ID currently set in the plugin settings (falls back to the default if left empty)
-const idOf = (g: Guide): string => String((settings.store as any)[g.setting] ?? "").trim() || g.messageId;
+const guidesFor = (platform: Platform) => GUIDES.filter(g => platform === "ps4" || g.ps5Setting);
+
+// The message ID for a guide: an empty PS4 box falls back to the original ID, an empty PS5 box means "not set yet".
+const idOf = (g: Guide, platform: Platform): string => {
+    const store = settings.store as any;
+    if (platform === "ps4") return String(store[g.ps4Setting] ?? "").trim() || g.ps4Id;
+    return g.ps5Setting ? String(store[g.ps5Setting] ?? "").trim() : "";
+};
 
 const settings = definePluginSettings({
-    resignId: { type: OptionType.STRING, description: "Resign guide: message ID", default: GUIDES[0].messageId },
-    reregionId: { type: OptionType.STRING, description: "Reregion guide: message ID", default: GUIDES[1].messageId },
-    decryptId: { type: OptionType.STRING, description: "Decrypt guide: message ID", default: GUIDES[2].messageId },
-    encryptId: { type: OptionType.STRING, description: "Encrypt guide: message ID", default: GUIDES[3].messageId },
-    accountIdId: { type: OptionType.STRING, description: "Account ID (hex) guide: message ID", default: GUIDES[4].messageId },
-    quickCodesId: { type: OptionType.STRING, description: "Quick codes (gundawg) guide: message ID", default: GUIDES[5].messageId },
+    resignId: { type: OptionType.STRING, description: "PS4 Resign guide: message ID", default: GUIDES[0].ps4Id },
+    reregionId: { type: OptionType.STRING, description: "PS4 Reregion guide: message ID", default: GUIDES[1].ps4Id },
+    decryptId: { type: OptionType.STRING, description: "PS4 Decrypt guide: message ID", default: GUIDES[2].ps4Id },
+    encryptId: { type: OptionType.STRING, description: "PS4 Encrypt guide: message ID", default: GUIDES[3].ps4Id },
+    accountIdId: { type: OptionType.STRING, description: "PS4 Account ID (hex) guide: message ID", default: GUIDES[4].ps4Id },
+    quickCodesId: { type: OptionType.STRING, description: "PS4 Quick codes (gundawg) guide: message ID", default: GUIDES[5].ps4Id },
+    ps5ResignId: { type: OptionType.STRING, description: "PS5 Resign guide: message ID", default: "" },
+    ps5ReregionId: { type: OptionType.STRING, description: "PS5 Reregion guide: message ID", default: "" },
+    ps5DecryptId: { type: OptionType.STRING, description: "PS5 Decrypt guide: message ID", default: "" },
+    ps5EncryptId: { type: OptionType.STRING, description: "PS5 Encrypt guide: message ID", default: "" },
+    ps5AccountIdId: { type: OptionType.STRING, description: "PS5 Account ID (hex) guide: message ID", default: "" },
     guideChannelId: {
         type: OptionType.STRING,
         description:
@@ -81,8 +100,11 @@ async function findSourceChannel(messageId: string): Promise<string | null> {
         const ids = await idsAround(dm.id, messageId);
         if (ids.includes(messageId)) {
             // the other guides are usually in the same DM, so remember those too
-            for (const g of GUIDES)
-                if (ids.includes(idOf(g))) cache[idOf(g)] = dm.id;
+            for (const p of PLATFORMS)
+                for (const g of guidesFor(p.id)) {
+                    const id = idOf(g, p.id);
+                    if (id && ids.includes(id)) cache[id] = dm.id;
+                }
             await DataStore.set(CACHE_KEY, cache);
             return dm.id;
         }
@@ -92,11 +114,15 @@ async function findSourceChannel(messageId: string): Promise<string | null> {
     return null;
 }
 
-async function sendGuide(guide: Guide, targetId: string) {
+async function sendGuide(guide: Guide, platform: Platform, targetId: string) {
+    const name = `${platform.toUpperCase()} ${guide.label}`;
     try {
-        const messageId = idOf(guide);
+        const messageId = idOf(guide, platform);
+        if (!messageId) {
+            return toast(`The ${name} message ID isn't set in the plugin settings`, "critical");
+        }
         if (!/^\d{15,25}$/.test(messageId)) {
-            return toast(`The ${guide.label} message ID in the plugin settings isn't a valid ID`, "critical");
+            return toast(`The ${name} message ID in the plugin settings isn't a valid ID`, "critical");
         }
         const sourceId = await findSourceChannel(messageId);
         if (!sourceId) {
@@ -119,7 +145,7 @@ async function sendGuide(guide: Guide, targetId: string) {
         });
     } catch (e: any) {
         console.error("[SendGuide] failed", e);
-        toast(`Couldn't send the ${guide.label} guide: ${e?.body?.message ?? e?.message ?? e}`, "critical");
+        toast(`Couldn't send the ${name} guide: ${e?.body?.message ?? e?.message ?? e}`, "critical");
     }
 }
 
@@ -128,13 +154,21 @@ const patch: NavContextMenuPatchCallback = (children, { message }: any) => {
     children.push(
         <Menu.MenuGroup id="vc-send-guide-group">
             <Menu.MenuItem id="vc-send-guide" label="Send guide">
-                {GUIDES.map(g => (
-                    <Menu.MenuItem
-                        key={g.key}
-                        id={`vc-send-guide-${g.key}`}
-                        label={g.label}
-                        action={() => sendGuide(g, message.channel_id)}
-                    />
+                {PLATFORMS.map(p => (
+                    <Menu.MenuItem key={p.id} id={`vc-send-guide-${p.id}`} label={p.label}>
+                        {guidesFor(p.id).map(g => {
+                            const isSet = !!idOf(g, p.id);
+                            return (
+                                <Menu.MenuItem
+                                    key={g.key}
+                                    id={`vc-send-guide-${p.id}-${g.key}`}
+                                    label={isSet ? g.label : `${g.label} (not set)`}
+                                    disabled={!isSet}
+                                    action={() => sendGuide(g, p.id, message.channel_id)}
+                                />
+                            );
+                        })}
+                    </Menu.MenuItem>
                 ))}
             </Menu.MenuItem>
         </Menu.MenuGroup>
@@ -143,7 +177,7 @@ const patch: NavContextMenuPatchCallback = (children, { message }: any) => {
 
 export default definePlugin({
     name: "SendGuide",
-    description: "Adds a \"Send guide\" option to the message right-click menu that forwards a saved guide message into the current channel",
+    description: "Adds a \"Send guide\" option to the message right-click menu (PS4 or PS5, then the guide) that forwards a saved guide message into the current channel",
     authors: [{ name: "zxijz", id: 0n }],
     settings,
     contextMenus: {
